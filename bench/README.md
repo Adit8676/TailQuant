@@ -69,3 +69,6 @@ descending order.
   It measures neither peak memory nor process RSS.
 - `snapshot_bytes` is the actual byte count returned by each serializer.
   The two formats differ. Neither is intended to load the other's files.
+- `released_bytes` records the retained size after calling TailQuant's
+  `release_workspace()` outside the timers. The baseline has no equivalent
+  operation so this column is empty for its rows.

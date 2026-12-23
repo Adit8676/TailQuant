@@ -79,7 +79,6 @@ TDigest TDigest::deserialize(std::span<const std::byte> bytes) {
         require(point || weight > 1);
         all_points &= point;
         digest.nodes_.push_back({mean, weight, point});
-        digest.centers_.push_back(digest.count_ + 0.5 * weight);
         digest.count_ += weight;
         previous = mean;
     }

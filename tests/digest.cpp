@@ -115,11 +115,36 @@ void streams() {
     check_order(d, sorted);
 }
 
+void curved_distribution() {
+    // Exponential quantile curve over a grid independent of the benchmark.
+    TDigest d(80);
+    constexpr int n = 80'000;
+    for (int i = 0; i < n; ++i) d.add(std::exp(6.0 * i / n));
+    for (int i = 50; i <= 950; ++i) {
+        const double q = i / 1000.0;
+        const double x = d.quantile(q);
+        CHECK(std::abs(d.cdf(x) - q) < 1e-10);
+        CHECK(std::abs(std::log(x) / 6 - q) < 0.001);
+    }
+    const double old = d.quantile(0.5);
+    const auto bytes = d.reserved_bytes();
+    const auto before = d.serialize();
+    d.release_workspace();
+    CHECK(d.reserved_bytes() < bytes && d.serialize() == before);
+    CHECK(old == d.quantile(0.5));
+    d.add_repeated(1'000, n * 2);
+    CHECK(d.quantile(0.5) == 1'000 && d.quantile(0.5) > old);
+    CHECK(std::abs(d.cdf(900) - 1.0 / 3) < 1e-12);
+    d.add(2000);
+    CHECK(d.quantile(1) == 2000 && d.size() <= d.compression());
+}
+
 int main() {
     try {
         edge_cases();
         point_masses();
         streams();
+        curved_distribution();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

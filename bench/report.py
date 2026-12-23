@@ -63,11 +63,12 @@ def report(groups):
         def bounds(key):
             values = [int(r[key]) for r in results]
             low, high = min(values), max(values)
-            return low if low == high else f"{low}–{high}"
+            return low if low == high else f"{low}-{high}"
 
+        released = bounds("released_bytes") if results[0].get("released_bytes") else "n/a"
         rows.append([names[engine], bounds("centroids"), bounds("retained_bytes"),
-                     bounds("snapshot_bytes")])
-    table(["Engine", "Centroids", "Reserved bytes", "Snapshot bytes"], rows)
+                     released, bounds("snapshot_bytes")])
+    table(["Engine", "Centroids", "Reserved bytes", "After release", "Snapshot bytes"], rows)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ TDigest::TDigest(std::size_t compression) {
     pending_.reserve(9 * compression);
     scratch_.reserve(compression);
     nodes_.reserve(compression);
-    centers_.reserve(compression);
+    index_.reserve(compression);
 }
 
 void TDigest::check_room(std::uint64_t n) const {
@@ -56,6 +56,7 @@ void TDigest::extend_range(double low, double high) noexcept {
 void TDigest::add(double value) {
     validate(value);
     check_room(1);
+    if (pending_.empty()) pending_.reserve(9 * compression());
     pending_.push_back(value);
     extend_range(value, value);
     ++count_;
@@ -106,9 +107,15 @@ void TDigest::clear() noexcept {
     nodes_.clear();
     pending_.clear();
     scratch_.clear();
-    centers_.clear();
+    index_.clear();
     count_ = 0;
     min_ = max_ = nan;
+}
+
+void TDigest::release_workspace() {
+    prepare_index();
+    std::vector<double>().swap(pending_);
+    std::vector<Centroid>().swap(scratch_);
 }
 
 std::size_t TDigest::size() const {
@@ -118,7 +125,8 @@ std::size_t TDigest::size() const {
 
 std::size_t TDigest::reserved_bytes() const noexcept {
     return sizeof(*this) + (nodes_.capacity() + scratch_.capacity()) * sizeof(Centroid)
-        + (scale_.capacity() + centers_.capacity() + pending_.capacity()) * sizeof(double);
+        + (scale_.capacity() + pending_.capacity()) * sizeof(double)
+        + index_.capacity() * sizeof(Knot);
 }
 
 // Merge two sorted sources directly into reusable storage. A raw batch only
@@ -140,6 +148,7 @@ void TDigest::combine(std::span<const T> sorted, std::uint64_t total) const {
 
     // Preserve discrete data exactly when its distinct values fit the budget.
     scratch_.clear();
+    scratch_.reserve(budget);
     while (a != nodes_.end() || b != sorted.end()) {
         const auto next = take();
         if (!scratch_.empty() && next.mean == scratch_.back().mean) {
@@ -188,13 +197,46 @@ void TDigest::combine(std::span<const T> sorted, std::uint64_t total) const {
         scratch_.push_back(group);
     }
 
-    centers_.clear();
-    std::uint64_t prefix = 0;
-    for (const auto& node : scratch_) {
-        centers_.push_back(prefix + 0.5 * node.weight);
-        prefix += node.weight;
-    }
+    index_.clear();
     nodes_.swap(scratch_);
+}
+
+void TDigest::prepare_index() const {
+    compress();
+    if (!index_.empty()) return;
+    index_.resize(nodes_.size());
+    std::uint64_t prefix = 0;
+    double previous_turn = 0;
+    for (std::size_t i = 0; i < nodes_.size(); ++i) {
+        const auto& c = nodes_[i];
+        const double w = static_cast<double>(c.weight);
+        double turn = 0;
+        if (i > 0 && i + 1 < nodes_.size() && !c.point) {
+            const auto& a = nodes_[i - 1];
+            const auto& b = nodes_[i + 1];
+            const double dl = 0.5 * (a.weight + w);
+            const double dr = 0.5 * (b.weight + w);
+            const double left = (c.mean - a.mean) / dl;
+            const double right = (b.mean - c.mean) / dr;
+            // Estimate Q''/(2 Q') from neighboring secants. Fall back to
+            // linear interpolation across atoms, flat spots or overflow.
+            if (!a.point && !b.point && left > 0 && right > 0 && std::isfinite(left + right)) {
+                turn = ((right - left) / (left + right)) * (2 / (dl + dr));
+            }
+        }
+        // For a locally quadratic quantile function Q, the mean over a bin
+        // is offset from Q(midpoint) by Q'' * width^2 / 24. Bound the rank
+        // shift to keep each knot strictly inside its own interval.
+        const double shift = std::clamp(turn * w / 12, -0.125, 0.125);
+        index_[i] = {prefix + w * (0.5 + shift), 0};
+        if (i > 0 && !c.point && !nodes_[i - 1].point) {
+            const double width = index_[i].rank - index_[i - 1].rank;
+            // |bend| < 1 keeps t + bend*t*(t-1) strictly increasing.
+            index_[i - 1].bend = std::clamp(width * (turn + previous_turn) * 0.5, -0.9, 0.9);
+        }
+        previous_turn = turn;
+        prefix += c.weight;
+    }
 }
 
 double TDigest::quantile(double q) const {
@@ -202,11 +244,11 @@ double TDigest::quantile(double q) const {
     if (!count_) return nan;
     if (q == 0) return min_;
     if (q == 1) return max_;
-    compress();
-
+    prepare_index();
     const double rank = q * count_;
-    const auto it = std::lower_bound(centers_.begin(), centers_.end(), rank);
-    const auto i = static_cast<std::size_t>(it - centers_.begin());
+    const auto it = std::lower_bound(index_.begin(), index_.end(), rank,
+        [](const Knot& k, double r) { return k.rank < r; });
+    const auto i = static_cast<std::size_t>(it - index_.begin());
 
     // Point masses occupy their entire rank interval. Interpolate only
     // between the edges of those intervals and the centers of mixed groups.
@@ -214,7 +256,7 @@ double TDigest::quantile(double q) const {
     double left = min_;
     if (i > 0) {
         const auto& prev = nodes_[i - 1];
-        lo = centers_[i - 1] + (prev.point ? 0.5 * prev.weight : 0);
+        lo = index_[i - 1].rank + (prev.point ? 0.5 * prev.weight : 0);
         left = prev.mean;
         if (rank <= lo) return left;
     }
@@ -222,29 +264,35 @@ double TDigest::quantile(double q) const {
     double right = max_;
     if (i < nodes_.size()) {
         const auto& next = nodes_[i];
-        hi = centers_[i] - (next.point ? 0.5 * next.weight : 0);
+        hi = index_[i].rank - (next.point ? 0.5 * next.weight : 0);
         right = next.mean;
         if (rank >= hi) return right;
     }
-    return std::lerp(left, right, (rank - lo) / (hi - lo));
+    const double t = (rank - lo) / (hi - lo);
+    const double bend = i ? index_[i - 1].bend : 0;
+    return std::lerp(left, right, t + bend * t * (t - 1));
 }
 
 double TDigest::cdf(double x) const {
     if (!count_ || std::isnan(x)) return nan;
     if (x < min_) return 0;
     if (x >= max_) return 1;
-    compress();
-
+    prepare_index();
     const auto it = std::upper_bound(nodes_.begin(), nodes_.end(), x,
         [](double value, const Centroid& c) { return value < c.mean; });
     const auto i = static_cast<std::size_t>(it - nodes_.begin());
-    const double lo = i == 0 ? 0 : centers_[i - 1]
+    const double lo = i == 0 ? 0 : index_[i - 1].rank
         + (nodes_[i - 1].point ? 0.5 * nodes_[i - 1].weight : 0);
-    const double hi = i == nodes_.size() ? count_ : centers_[i]
+    const double hi = i == nodes_.size() ? count_ : index_[i].rank
         - (nodes_[i].point ? 0.5 * nodes_[i].weight : 0);
     const double left = i == 0 ? min_ : nodes_[i - 1].mean;
     const double right = i == nodes_.size() ? max_ : nodes_[i].mean;
-    return std::lerp(lo, hi, fraction(x, left, right)) / count_;
+    const double y = fraction(x, left, right);
+    const double bend = i ? index_[i - 1].bend : 0;
+    // Invert y = t + bend*t*(t-1) without subtracting nearly equal roots.
+    const double b = 1 - bend;
+    const double t = 2 * y / (b + std::sqrt(b * b + 4 * bend * y));
+    return std::lerp(lo, hi, std::clamp(t, 0.0, 1.0)) / count_;
 }
 
 }  // namespace tailquant

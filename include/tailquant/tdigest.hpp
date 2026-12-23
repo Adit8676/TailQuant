@@ -9,7 +9,8 @@
 namespace tailquant {
 
 // A streaming digest with a hard cap on the number of retained centroids.
-// Queries flush pending data. One writer per digest, including lazy flushes.
+// Queries may flush pending data and build a search index. See release_workspace()
+// for sharing a digest between readers.
 class TDigest {
 public:
     explicit TDigest(std::size_t compression = 100);
@@ -19,6 +20,9 @@ public:
     void add_repeated(double value, std::uint64_t occurrences);
     void merge(const TDigest& other);
     void compress() const;
+    // Finish lazy work and free ingestion buffers. Safe for concurrent read-only
+    // queries afterwards. Adding data again restores the working space.
+    void release_workspace();
     void clear() noexcept;
 
     // q in [0,1]. Exact point masses use the nearest-rank convention.
@@ -44,6 +48,10 @@ private:
         std::uint64_t weight;
         bool point;  // All observations are known to be exactly equal.
     };
+    struct Knot {
+        double rank;
+        double bend;  // Quadratic correction for the interval to the right.
+    };
 
     // Half-integer midpoint ranks are exactly representable through this count.
     static constexpr std::uint64_t max_count = std::uint64_t{1} << 52;
@@ -52,6 +60,7 @@ private:
     template<class T>
     void combine(std::span<const T> sorted, std::uint64_t total) const;
     void check_room(std::uint64_t n) const;
+    void prepare_index() const;
     void extend_range(double low, double high) noexcept;
 
     std::uint64_t count_ = 0;
@@ -61,7 +70,7 @@ private:
     mutable std::vector<double> pending_;
     mutable std::vector<Centroid> nodes_;
     mutable std::vector<Centroid> scratch_;
-    mutable std::vector<double> centers_;
+    mutable std::vector<Knot> index_;
 };
 
 }  // namespace tailquant

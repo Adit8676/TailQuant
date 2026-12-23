@@ -98,6 +98,11 @@ void run(const Workload& w, const char* name, std::size_t trial) {
         const double exact = w.sorted[rank];
         std::cout << ',' << rank_error << ',' << std::abs(exact - x);
     }
+    std::cout << ',';
+    if constexpr (requires { digest.release_workspace(); }) {
+        digest.release_workspace();
+        std::cout << digest.reserved_bytes();
+    }
     std::cout << '\n';
 }
 
@@ -124,7 +129,7 @@ int main(int argc, char** argv) try {
               << "engine,distribution,order,n,budget,trial,centroids,retained_bytes,"
               << "snapshot_bytes,build_mps,query_mps,checksum";
     for (double q : probabilities) std::cout << ",rank_" << q << ",abs_" << q;
-    std::cout << '\n';
+    std::cout << ",released_bytes\n";
     for (std::size_t k = 0; k < distributions.size(); ++k) {
         auto data = generate(n, k);
         auto sorted = data;

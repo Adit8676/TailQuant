@@ -1,6 +1,7 @@
 #include <tailquant/tdigest.hpp>
-#ifdef TAILQUANT_BASELINE
-#include <tdigest.h>
+#ifdef TAILQUANT_WITH_DATASKETCHES
+#include <kll_sketch.hpp>
+#include <tdigest.hpp>
 #endif
 
 #include <algorithm>
@@ -9,11 +10,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -22,11 +26,9 @@ using Clock = std::chrono::steady_clock;
 using Samples = std::vector<double>;
 constexpr std::array probabilities{0.0001, 0.001, 0.01, 0.5, 0.9, 0.99, 0.999, 0.9999};
 constexpr std::array distributions{"uniform", "normal", "exponential", "lognormal", "bimodal"};
-constexpr std::array orders{"random", "ascending", "descending"};
-constexpr std::uint64_t seed = 8676;
 
-Samples generate(std::size_t n, std::size_t kind, std::uint64_t base = seed) {
-    std::mt19937_64 random(base + kind);
+Samples generate(std::size_t n, std::size_t kind, std::uint64_t seed) {
+    std::mt19937_64 random(seed);
     std::uniform_real_distribution<double> uniform(0.0, 1.0);
     std::normal_distribution<double> normal(0.0, 1.0);
     std::exponential_distribution<double> exponential(1.0);
@@ -48,48 +50,70 @@ Samples generate(std::size_t n, std::size_t kind, std::uint64_t base = seed) {
     return samples;
 }
 
+Samples read_samples(const char* path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open sample file");
+    Samples samples;
+    while (in >> std::ws && in.peek() != EOF) {
+        double value;
+        if (!(in >> value) || !std::isfinite(value)) {
+            throw std::runtime_error("expected finite numbers in sample file");
+        }
+        samples.push_back(value);
+    }
+    if (in.bad() || samples.empty()) throw std::runtime_error("unreadable or empty sample file");
+    return samples;
+}
+
 struct Workload {
     const Samples& stream;
     const Samples& sorted;
     const Samples& queries;
     const char* distribution;
     const char* order;
-    std::size_t budget;
+    std::size_t compression;
+    std::size_t trial;
+    std::uint64_t seed;
 };
 
-std::size_t retained_bytes(const tailquant::TDigest& d) {
-    return d.reserved_bytes();
+template<class Sketch>
+double quantile(const Sketch& sketch, double q) {
+    if constexpr (requires { sketch.quantile(q); }) return sketch.quantile(q);
+    else return sketch.get_quantile(q);
 }
 
-#ifdef TAILQUANT_BASELINE
-std::size_t retained_bytes(const ::TDigest& d) {
-    return sizeof(d) + d.centroids().capacity() * sizeof(::TDigest::Centroid);
-}
-#endif
-
-template<class Digest>
-void run(const Workload& w, const char* name, std::size_t trial) {
+template<class Sketch>
+void measure(const Workload& w, const char* engine, bool warmup) {
     const auto start = Clock::now();
-    Digest digest(w.budget);
-    for (double v : w.stream) digest.add(v);
-    digest.compress();
+    auto sketch = [&] {
+        if constexpr (std::is_same_v<Sketch, tailquant::TDigest>) return Sketch(w.compression);
+        else return Sketch{};
+    }();
+    for (double v : w.stream) {
+        if constexpr (requires { sketch.add(v); }) sketch.add(v);
+        else sketch.update(v);
+    }
+    // Force lazy compression and index construction before timing repeated reads.
+    double checksum = quantile(sketch, 0.5);
     const auto built = Clock::now();
-    double checksum = 0;
-    for (double q : w.queries) checksum += digest.quantile(q);
+    for (double q : w.queries) checksum += quantile(sketch, q);
     const auto end = Clock::now();
 
+    if (!std::isfinite(checksum)) throw std::runtime_error("non-finite checksum");
+    if (warmup) return;
     const double build_s = std::chrono::duration<double>(built - start).count();
     const double query_s = std::chrono::duration<double>(end - built).count();
-    if (!std::isfinite(checksum)) throw std::runtime_error("non-finite checksum");
-    if (trial == 0) return;  // Warm up both paths before recording timings.
     const auto n = w.sorted.size();
-    std::cout << name << ',' << w.distribution << ',' << w.order << ',' << n << ','
-              << w.budget << ',' << trial << ',' << digest.size() << ','
-              << retained_bytes(digest) << ',' << digest.serialize().size() << ','
-              << n / build_s / 1e6 << ',' << w.queries.size() / query_s / 1e6
+    std::cout << engine << ',';
+    if constexpr (requires { sketch.get_k(); }) std::cout << sketch.get_k();
+    else std::cout << sketch.compression();
+    std::cout << ',' << w.distribution << ',' << w.order << ',' << n << ',' << w.trial
+              << ',' << w.seed << ',' << w.queries.size() << ',' << sketch.serialize().size()
+              << ',' << n / build_s / 1e6 << ',' << w.queries.size() / query_s / 1e6
               << ',' << checksum;
     for (double q : probabilities) {
-        const auto x = digest.quantile(q);
+        const auto x = quantile(sketch, q);
+        if (!std::isfinite(x)) throw std::runtime_error("non-finite estimate");
         const auto [low, high] = std::equal_range(w.sorted.begin(), w.sorted.end(), x);
         const double lower = (low - w.sorted.begin()) / double(n);
         const double upper = (high - w.sorted.begin()) / double(n);
@@ -97,13 +121,41 @@ void run(const Workload& w, const char* name, std::size_t trial) {
         const auto rank = static_cast<std::size_t>(std::ceil(q * n)) - 1;
         const double exact = w.sorted[rank];
         std::cout << ',' << rank_error << ',' << std::abs(exact - x);
-    }
-    std::cout << ',';
-    if constexpr (requires { digest.release_workspace(); }) {
-        digest.release_workspace();
-        std::cout << digest.reserved_bytes();
+        if (q == 0.999) std::cout << ',' << exact << ',' << x;
     }
     std::cout << '\n';
+}
+
+void run(const Workload& w) {
+    using Run = void (*)(const Workload&, const char*, bool);
+    struct Engine {
+        const char* name;
+        Run measure;
+        std::size_t compression = 100;
+    };
+    const Engine engines[] = {
+        {"tailquant", measure<tailquant::TDigest>},
+#ifdef TAILQUANT_WITH_DATASKETCHES
+        {"apache_tdigest", measure<datasketches::tdigest<double>>},
+        {"apache_kll", measure<datasketches::kll_sketch<double>>},
+#endif
+        {"tailquant", measure<tailquant::TDigest>, w.compression},
+    };
+    const auto count = std::size(engines) - (w.compression == 100);
+    auto pass = [&](bool warmup) {
+#ifdef TAILQUANT_WITH_DATASKETCHES
+        // In 5.3.1 KLL draws compaction bits from its own thread-local engine.
+        datasketches::random_utils::random_bit.seed(static_cast<std::uint32_t>(7137 + w.trial));
+#endif
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& engine = engines[(i + w.trial - 1) % count];
+            auto workload = w;
+            workload.compression = engine.compression;
+            engine.measure(workload, engine.name, warmup);
+        }
+    };
+    if (w.trial == 1) pass(true);
+    pass(false);
 }
 
 std::size_t number(std::string_view text) {
@@ -119,34 +171,41 @@ std::size_t number(std::string_view text) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    if (argc > 4) throw std::invalid_argument("usage: tq_bench [samples [repeats [compression]]]");
+    if (argc > 5) throw std::invalid_argument(
+        "usage: tq_bench [samples [trials [extra_compression [input.txt]]]]");
     const auto n = argc > 1 ? number(argv[1]) : 1'000'000;
-    const auto repeats = argc > 2 ? number(argv[2]) : 5;
-    const auto budget = argc > 3 ? number(argv[3]) : 100;
-    if (repeats > 1000) throw std::invalid_argument("at most 1000 repetitions");
+    const auto trials = argc > 2 ? number(argv[2]) : 8;
+    const auto compression = argc > 3 ? number(argv[3]) : 256;
+    if (trials > 1000) throw std::invalid_argument("at most 1000 trials");
     const auto queries = generate(200'000, 0, 1776);
-    std::cout << std::setprecision(12)
-              << "engine,distribution,order,n,budget,trial,centroids,retained_bytes,"
-              << "snapshot_bytes,build_mps,query_mps,checksum";
-    for (double q : probabilities) std::cout << ",rank_" << q << ",abs_" << q;
-    std::cout << ",released_bytes\n";
-    for (std::size_t k = 0; k < distributions.size(); ++k) {
-        auto data = generate(n, k);
-        auto sorted = data;
-        std::sort(sorted.begin(), sorted.end());
-        for (int order = 0; order < 3; ++order) {
-            if (order == 1) data = sorted;
-            if (order == 2) std::reverse(data.begin(), data.end());
-            const Workload w{data, sorted, queries, distributions[k], orders[order], budget};
-            for (std::size_t trial = 0; trial <= repeats; ++trial) {
-#ifdef TAILQUANT_BASELINE
-                if (trial % 2 == 0) run<::TDigest>(w, "baseline", trial);
-#endif
-                run<tailquant::TDigest>(w, "tailquant", trial);
-#ifdef TAILQUANT_BASELINE
-                if (trial % 2 == 1) run<::TDigest>(w, "baseline", trial);
-#endif
-            }
+    const auto input = argc > 4 ? read_samples(argv[4]) : Samples{};
+    auto reference = input;
+    std::sort(reference.begin(), reference.end());
+
+    std::cout << std::setprecision(15)
+              << "engine,parameter,distribution,order,n,trial,seed,queries,snapshot_bytes,"
+              << "build_mps,query_mps,checksum";
+    for (double q : probabilities) {
+        std::cout << ",rank_" << q << ",abs_" << q;
+        if (q == 0.999) std::cout << ",exact_p999,estimate_p999";
+    }
+    std::cout << '\n';
+    for (std::size_t trial = 1; trial <= trials; ++trial) {
+        for (std::size_t k = 0; k < distributions.size(); ++k) {
+            const auto seed = 8676 + distributions.size() * (trial - 1) + k;
+            auto data = generate(n, k, seed);
+            auto sorted = data;
+            std::sort(sorted.begin(), sorted.end());
+            auto benchmark = [&](const Samples& stream, const char* order) {
+                run({stream, sorted, queries, distributions[k], order, compression, trial, seed});
+            };
+            benchmark(data, "random");
+            benchmark(sorted, "ascending");
+            std::reverse_copy(sorted.begin(), sorted.end(), data.begin());
+            benchmark(data, "descending");
+        }
+        if (!input.empty()) {
+            run({input, reference, queries, "file", "original", compression, trial, 0});
         }
     }
 } catch (const std::exception& e) {

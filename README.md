@@ -50,63 +50,33 @@ and link your target to `TailQuant::tailquant`.
 
 ## Benchmark results
 
-With a 100-centroid budget, TailQuant processed **13.21 million random samples/s**
-and answered **14.40 million queries/s** in this run. The comparison uses
-[Grimreaper00025/TDigest at a642960](https://github.com/Grimreaper00025/TDigest/tree/a6429605386711b1bca1c7e30035e115f48373ef)
-as a baseline. Both ran single-threaded in the same executable.
+TailQuant was measured alongside the t-digest and KLL implementations in
+[Apache DataSketches C++ 5.3.1](https://github.com/apache/datasketches-cpp/releases/tag/5.3.1).
+All four configurations ran single-threaded in the same executable. Each
+received the same inputs and query probabilities.
 
-[Run the benchmark](bench/README.md) · [Inspect all 150 measurements](bench/results.csv)
-
-### Throughput
-
-The first three columns show millions of samples ingested per second, including
-final compression. The last shows millions of quantile queries per second on
-the completed digest, including the first index build.
-
-| Engine | Random | Ascending | Descending | Queries |
+| Implementation | Random input (M/s) | Queries (M/s) | p99.9 rank error (ppm) | Serialized bytes |
 |:---|---:|---:|---:|---:|
-| TailQuant | 13.21 | 58.04 | 57.99 | 14.40 |
-| TDigest | 10.27 | 39.01 | 29.02 | 7.35 |
+| TailQuant, compression 100 | 15.95 | 18.22 | 7 | 1,520 |
+| TailQuant, compression 256 | 14.07 | 15.46 | 4 | 3,776 |
+| Apache t-digest, k = 200 | 9.95 | 3.89 | 4 | 4,256 |
+| Apache KLL, k = 200 | 24.75 | 14.03 | 443.5 | 5,000 |
 
-### Accuracy
+These are medians from eight trials on five synthetic distributions with
+one million values each. The input column uses random order. The other
+columns include random, ascending and descending orders. One part per
+million (ppm) corresponds to one position in the sorted sample. The
+parameters have different meanings, so the table includes actual snapshot sizes.
 
-Rank error measures how far the estimate lands from the requested percentile.
-At one million samples, **1 ppm equals one position** in the sorted data.
-Lower is better. The table covers all 15 distribution and order combinations.
+**Market data.** Across [1,114,623 BTC/USDT spot trades](bench/README.md#prepare-the-trade-data)
+from January 1, 2024, the exact p99.9 trade value was 46,717.42 USDT.
+TailQuant at its default compression estimated 48,170.68 USDT. Apache
+t-digest came closest at 46,769.06 USDT. KLL ingested the most trades
+per second. The results cover one trading day and one machine.
 
-| Statistic | Engine | p0.01 | p0.1 | p1 | p50 | p90 | p99 | p99.9 | p99.99 |
-|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Worst | TailQuant | 22 | 43 | 90 | 254 | 148 | 96 | 47 | 23 |
-| Worst | TDigest | 279 | 270 | 474 | 3,674 | 362 | 387 | 327 | 154 |
-| Median | TailQuant | 4 | 6 | 17 | 48 | 54 | 13 | 6 | 2 |
-| Median | TDigest | 39 | 81 | 129 | 122 | 36 | 220 | 109 | 24 |
-
-TailQuant had lower worst-case error at all eight measured percentiles.
-TDigest had lower median p90 error. For a value comparison, on randomly
-ordered lognormal data the absolute p99.9 error was 0.097 for TailQuant
-and 20.299 for TDigest, in the original data units.
-
-### Space
-
-| Engine | Centroids | Bytes retained | Snapshot bytes |
-|:---|---:|---:|---:|
-| TailQuant | 92–100 | 14,544 | 1,504–1,632 |
-| TDigest | 100 | 1,704 | 1,644 |
-
-TailQuant retains its input buffer and scratch space for reuse. Calling
-`release_workspace()` reduced it to **4,944 bytes** with the query index
-intact. Retained size counts the object and vector capacities after final
-compression. Temporary allocations and allocator overhead are excluded.
-
-### Setup
-
-Intel Core i3-1115G4, Ubuntu 24.04 under WSL2, GCC 13.3, C++20,
-`-O3 -DNDEBUG`. Each workload used one million samples and 200,000 queries.
-Five distributions (uniform, normal, exponential, lognormal and bimodal)
-each ran in three orders. After one warm-up, five timed repetitions alternated
-which engine ran first. Rates are medians of per-workload medians. These
-synthetic workloads use one seed per distribution. Hardware and system
-load affect the timings.
+[Method, hardware and full results](bench/README.md) ·
+[Raw measurements](bench/results.csv) ·
+[Reproduce the run](bench/README.md#reproduce-the-run)
 
 ## How it works
 

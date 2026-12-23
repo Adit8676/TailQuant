@@ -20,6 +20,25 @@ jobs:
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --output-on-failure
 
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apache/datasketches-cpp
+          ref: 4827417fa82091915f490c8ef97c7692dcc9b1b8 # 5.3.1
+          path: build/datasketches
+          persist-credentials: false
+      - run: >
+          cmake -S . -B build/compare -DCMAKE_BUILD_TYPE=Release
+          -DTAILQUANT_BENCHMARK=ON -DTAILQUANT_DATASKETCHES=build/datasketches
+      - run: cmake --build build/compare --target tq_bench --parallel 2
+      - run: ./build/compare/tq_bench 10000 1 256 > build/smoke.csv
+      - run: python3 bench/report.py build/smoke.csv
+
   sanitize:
     runs-on: ubuntu-latest
     steps:

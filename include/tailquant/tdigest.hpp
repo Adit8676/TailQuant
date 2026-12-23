@@ -26,6 +26,10 @@ public:
     // Estimated fraction of observations <= x.
     [[nodiscard]] double cdf(double x) const;
 
+    // Versioned, little-endian snapshots. Loading validates the encoded counts.
+    [[nodiscard]] std::vector<std::byte> serialize() const;
+    [[nodiscard]] static TDigest deserialize(std::span<const std::byte> bytes);
+
     [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
     [[nodiscard]] std::size_t compression() const noexcept { return scale_.size(); }
     [[nodiscard]] std::size_t size() const;

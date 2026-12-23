@@ -1,0 +1,10 @@
+add_executable(tq_bench benchmark.cpp)
+target_link_libraries(tq_bench PRIVATE TailQuant::tailquant)
+set_target_properties(tq_bench PROPERTIES CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+set(TAILQUANT_BASELINE "" CACHE PATH "Optional local checkout of Grimreaper00025/TDigest")
+if(TAILQUANT_BASELINE)
+  target_sources(tq_bench PRIVATE "${TAILQUANT_BASELINE}/src/tdigest.cpp")
+  target_include_directories(tq_bench PRIVATE "${TAILQUANT_BASELINE}/include")
+  target_compile_definitions(tq_bench PRIVATE TAILQUANT_BASELINE=1)
+endif()

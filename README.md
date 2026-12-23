@@ -60,3 +60,21 @@ must be finite. The count limit is 2^52 so half-integer ranks remain exact.
 The implementation follows the merging approach described by
 [Dunning and Ertl](https://arxiv.org/abs/1902.04023), with a custom symmetric
 polynomial scale. Accuracy depends on the input distribution and merge order.
+
+## Benchmarks
+
+[Reproduce the comparison](bench/README.md) or inspect the [raw runs](bench/results.csv).
+On an Intel Core i3-1115G4 under Ubuntu 24.04 in WSL2 with GCC 13.3
+(`-O3 -DNDEBUG`), the initial comparison used one million samples,
+100 centroids and five timed repetitions per workload. Both engines ran on
+one thread in the same executable.
+
+| Engine | Random samples/s | Queries/s | Worst p90 rank error | Worst p99.9 rank error |
+|---|---:|---:|---:|---:|
+| TailQuant | 5.34 M | 6.46 M | 833 ppm | 46 ppm |
+| [TDigest](https://github.com/Grimreaper00025/TDigest/tree/a6429605386711b1bca1c7e30035e115f48373ef) | 4.90 M | 3.18 M | 362 ppm | 327 ppm |
+
+The lower p99.9 error comes with higher p90 error on this suite. TailQuant
+retained 13,744 bytes after compression, including its reusable workspace.
+TDigest retained 1,704 bytes. These are post-compression sizes, excluding
+temporary allocations.

@@ -26,7 +26,8 @@ def load(path):
     if not groups:
         raise ValueError("Empty benchmark")
 
-    expected = {(d, order) for d in DISTRIBUTIONS for order in ORDERS}
+    has_synthetic = any(any(key[0] in DISTRIBUTIONS for key in data) for data in groups.values())
+    expected = {(d, order) for d in DISTRIBUTIONS for order in ORDERS} if has_synthetic else set()
     if any(("file", "original") in data for data in groups.values()):
         expected.add(("file", "original"))
     reference = {}
@@ -80,6 +81,8 @@ def report(groups):
         print(f"The nearest-rank p99.9 is {reference:,.8f}.\n")
         table(["Implementation", "p99.9", "Abs. error", "Rank error (ppm)", "Build (M/s)", "Bytes"], rows)
 
+    if not any(key[0] in DISTRIBUTIONS for key in first):
+        return
     print("### Synthetic streams\n")
     rows = []
     synthetic = {}

@@ -68,6 +68,7 @@ private:
     double max_ = nan;
     std::vector<double> scale_;
     mutable std::vector<double> pending_;
+    mutable std::vector<double> sort_buffer_;
     mutable std::vector<Centroid> nodes_;
     mutable std::vector<Centroid> scratch_;
     mutable std::vector<Knot> index_;

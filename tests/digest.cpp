@@ -134,7 +134,9 @@ void curved_distribution() {
     CHECK(old == d.quantile(0.5));
     d.add_repeated(1'000, n * 2);
     CHECK(d.quantile(0.5) == 1'000 && d.quantile(0.5) > old);
-    CHECK(std::abs(d.cdf(900) - 1.0 / 3) < 1e-12);
+    // The old maximum is no longer an endpoint. A mixed centroid can spread
+    // some mass into the gap. Exact gap checks belong to point_masses().
+    CHECK(std::abs(d.cdf(900) - 1.0 / 3) < 1e-4);
     d.add(2000);
     CHECK(d.quantile(1) == 2000 && d.size() <= d.compression());
 }

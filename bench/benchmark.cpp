@@ -172,13 +172,18 @@ std::size_t number(std::string_view text) {
 
 int main(int argc, char** argv) try {
     if (argc > 5) throw std::invalid_argument(
-        "usage: tq_bench [samples [trials [extra_compression [input.txt]]]]");
-    const auto n = argc > 1 ? number(argv[1]) : 1'000'000;
-    const auto trials = argc > 2 ? number(argv[2]) : 8;
-    const auto compression = argc > 3 ? number(argv[3]) : 256;
+        "usage: tq_bench [samples [trials [extra_compression [input.txt]]]]\n"
+        "       tq_bench --file input.txt [trials [extra_compression]]");
+    const bool file_only = argc > 1 && std::string_view(argv[1]) == "--file";
+    if (file_only && argc < 3) throw std::invalid_argument("--file requires an input path");
+    const auto n = !file_only && argc > 1 ? number(argv[1]) : 1'000'000;
+    const int trial_arg = file_only ? 3 : 2;
+    const auto trials = argc > trial_arg ? number(argv[trial_arg]) : 8;
+    const auto compression = argc > trial_arg + 1 ? number(argv[trial_arg + 1]) : 256;
     if (trials > 1000) throw std::invalid_argument("at most 1000 trials");
     const auto queries = generate(200'000, 0, 1776);
-    const auto input = argc > 4 ? read_samples(argv[4]) : Samples{};
+    const auto input = file_only ? read_samples(argv[2])
+        : (argc > 4 ? read_samples(argv[4]) : Samples{});
     auto reference = input;
     std::sort(reference.begin(), reference.end());
 
@@ -191,7 +196,7 @@ int main(int argc, char** argv) try {
     }
     std::cout << '\n';
     for (std::size_t trial = 1; trial <= trials; ++trial) {
-        for (std::size_t k = 0; k < distributions.size(); ++k) {
+        for (std::size_t k = 0; !file_only && k < distributions.size(); ++k) {
             const auto seed = 8676 + distributions.size() * (trial - 1) + k;
             auto data = generate(n, k, seed);
             auto sorted = data;

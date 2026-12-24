@@ -1,6 +1,8 @@
 add_executable(tq_bench benchmark.cpp)
+add_executable(tq_merge merge.cpp)
+target_link_libraries(tq_merge PRIVATE TailQuant::tailquant)
 target_link_libraries(tq_bench PRIVATE TailQuant::tailquant)
-set_target_properties(tq_bench PROPERTIES
+set_target_properties(tq_bench tq_merge PROPERTIES
   CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 set(TAILQUANT_DATASKETCHES "" CACHE PATH "Optional Apache DataSketches C++ 5.3.1 source tree")

@@ -1,6 +1,7 @@
 #include <tailquant/tdigest.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -8,11 +9,51 @@
 namespace tailquant {
 namespace {
 
-// Inverse scale on a uniform grid. A flatter curve allocates narrower
-// rank intervals. Mirror the lower half to give both tails equal resolution.
+// Small batches cost less to sort directly than to initialize eight histograms.
+constexpr std::size_t radix_threshold = 512;
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+
+// Translate IEEE-754 sign/magnitude into an unsigned key ordered by value.
+// All inputs have already passed finite-value validation.
+std::uint64_t ordered_key(double value) {
+    const auto bits = std::bit_cast<std::uint64_t>(value);
+    constexpr auto sign = std::uint64_t{1} << 63;
+    return bits ^ ((0 - (bits >> 63)) | sign);
+}
+
+// Count all eight digits in one pass. A digit shared by the entire batch
+// needs no scatter. The maximum configured batch fits in a 32-bit offset.
+void radix_sort(std::vector<double>& values, std::vector<double>& temp) {
+    std::uint32_t offsets[8][256]{};
+    for (double x : values) {
+        const auto key = ordered_key(x);
+        for (unsigned i = 0; i < 8; ++i) ++offsets[i][(key >> (8 * i)) & 255];
+    }
+    temp.resize(values.size());
+    for (unsigned i = 0; i < 8; ++i) {
+        auto& buckets = offsets[i];
+        const auto first = (ordered_key(values.front()) >> (8 * i)) & 255;
+        if (buckets[first] == values.size()) continue;
+        std::uint32_t next = 0;
+        for (auto& offset : buckets) {
+            const auto size = offset;
+            offset = next;
+            next += size;
+        }
+        for (double x : values) {
+            const auto digit = (ordered_key(x) >> (8 * i)) & 255;
+            temp[buckets[digit]++] = x;
+        }
+        values.swap(temp);
+    }
+}
+
+// Warp the distance from the median before mapping through tanh. The linear
+// term controls resolution at the median, the quadratic term tightens the
+// tails. Normalization makes the two endpoints exactly 0 and 1.
 double boundary(double t) {
-    const double u = 2 * std::min(t, 1 - t);
-    const double q = 0.5 * u * u * u * u * (4 - 3 * u);
+    const double v = std::abs(2 * t - 1);
+    const double q = 0.5 * (1 - std::tanh(v * (2 + 3 * v)) / std::tanh(5.0));
     return t <= 0.5 ? q : 1 - q;
 }
 
@@ -39,6 +80,7 @@ TDigest::TDigest(std::size_t compression) {
         scale_.push_back(boundary(static_cast<double>(i) / compression));
     }
     pending_.reserve(9 * compression);
+    if (9 * compression >= radix_threshold) sort_buffer_.reserve(9 * compression);
     scratch_.reserve(compression);
     nodes_.reserve(compression);
     index_.reserve(compression);
@@ -95,6 +137,8 @@ void TDigest::compress() const {
     if (!std::is_sorted(pending_.begin(), pending_.end())) {
         if (std::is_sorted(pending_.rbegin(), pending_.rend())) {
             std::reverse(pending_.begin(), pending_.end());
+        } else if (pending_.size() >= radix_threshold) {
+            radix_sort(pending_, sort_buffer_);
         } else {
             std::sort(pending_.begin(), pending_.end());
         }
@@ -115,6 +159,7 @@ void TDigest::clear() noexcept {
 void TDigest::release_workspace() {
     prepare_index();
     std::vector<double>().swap(pending_);
+    std::vector<double>().swap(sort_buffer_);
     std::vector<Centroid>().swap(scratch_);
 }
 
@@ -125,7 +170,7 @@ std::size_t TDigest::size() const {
 
 std::size_t TDigest::reserved_bytes() const noexcept {
     return sizeof(*this) + (nodes_.capacity() + scratch_.capacity()) * sizeof(Centroid)
-        + (scale_.capacity() + pending_.capacity()) * sizeof(double)
+        + (scale_.capacity() + pending_.capacity() + sort_buffer_.capacity()) * sizeof(double)
         + index_.capacity() * sizeof(Knot);
 }
 
@@ -246,9 +291,14 @@ double TDigest::quantile(double q) const {
     if (q == 1) return max_;
     prepare_index();
     const double rank = q * count_;
-    const auto it = std::lower_bound(index_.begin(), index_.end(), rank,
-        [](const Knot& k, double r) { return k.rank < r; });
-    const auto i = static_cast<std::size_t>(it - index_.begin());
+    // Lower bound with a fixed search depth for a given index size. Keep
+    // ceil(n/2) candidates on either path so only the base depends on rank.
+    std::size_t i = 0;
+    for (auto n = index_.size(); n > 1; n -= n / 2) {
+        const auto step = n / 2;
+        if (index_[i + step - 1].rank < rank) i += step;
+    }
+    if (index_[i].rank < rank) ++i;
 
     // Point masses occupy their entire rank interval. Interpolate only
     // between the edges of those intervals and the centers of mixed groups.
